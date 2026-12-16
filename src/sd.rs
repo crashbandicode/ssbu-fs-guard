@@ -157,6 +157,8 @@ pub fn decide(mode: SafeMode, speed: SdSpeed) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SdStatus {
     pub speed: SdSpeed,
+    /// The raw SDK mode value, when the query succeeded.
+    pub raw: Option<u32>,
     pub degraded: bool,
     pub safe_mode: SafeMode,
     /// Optional diagnostic sinks are off.
@@ -165,6 +167,7 @@ pub struct SdStatus {
 
 const SPEED_UNSET: u32 = u32::MAX;
 static SPEED: AtomicU32 = AtomicU32::new(SPEED_UNSET);
+static RAW: AtomicU32 = AtomicU32::new(u32::MAX);
 // 0 auto, 1 on, 2 off.
 static MODE: AtomicU32 = AtomicU32::new(0);
 
@@ -187,7 +190,8 @@ pub fn speed() -> SdSpeed {
     if cached != SPEED_UNSET {
         return SdSpeed::from_code(cached);
     }
-    let detected = crate::guard::with(detect);
+    let (detected, raw) = crate::guard::with(detect);
+    RAW.store(raw, Ordering::Release);
     SPEED.store(detected.code(), Ordering::Release);
     detected
 }
@@ -195,8 +199,10 @@ pub fn speed() -> SdSpeed {
 pub fn sd_status() -> SdStatus {
     let safe_mode = safe_mode();
     let speed = speed();
+    let raw = RAW.load(Ordering::Acquire);
     SdStatus {
         speed,
+        raw: (raw != u32::MAX).then_some(raw),
         degraded: speed.is_degraded(),
         safe_mode,
         quiet: decide(safe_mode, speed),
@@ -213,7 +219,7 @@ pub fn quiet() -> bool {
 }
 
 #[cfg(target_os = "switch")]
-fn detect() -> SdSpeed {
+fn detect() -> (SdSpeed, u32) {
     use std::ffi::{c_char, c_void};
 
     #[repr(C)]
@@ -229,26 +235,27 @@ fn detect() -> SdSpeed {
     // SAFETY: LookupSymbol writes one address; a non-zero result leaves it unused.
     let found = unsafe { lookup_symbol(&mut address, name.as_ptr()) };
     if found.0 != 0 || address == 0 {
-        return SdSpeed::Unknown;
+        return (SdSpeed::Unknown, u32::MAX);
     }
     // SAFETY: the symbol is the SDK's `Result GetSdCardSpeedMode(SdCardSpeedMode*)`.
     let get: extern "C" fn(*mut u32) -> NnResult =
         unsafe { std::mem::transmute::<*const c_void, _>(address as *const c_void) };
     let mut raw = u32::MAX;
     if get(&mut raw).0 != 0 {
-        return SdSpeed::Unknown;
+        return (SdSpeed::Unknown, u32::MAX);
     }
-    SdSpeed::from_raw(raw)
+    (SdSpeed::from_raw(raw), raw)
 }
 
 #[cfg(not(target_os = "switch"))]
-fn detect() -> SdSpeed {
-    SdSpeed::Unknown
+fn detect() -> (SdSpeed, u32) {
+    (SdSpeed::Unknown, u32::MAX)
 }
 
 #[cfg(test)]
 pub(crate) fn set_speed_for_test(speed: Option<SdSpeed>) {
     SPEED.store(speed.map_or(SPEED_UNSET, SdSpeed::code), Ordering::Release);
+    RAW.store(u32::MAX, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -320,6 +327,7 @@ mod tests {
         set_safe_mode(SafeMode::Auto);
         let status = sd_status();
         assert_eq!(status.speed, SdSpeed::HighSpeed);
+        assert_eq!(status.raw, None);
         assert!(status.degraded && status.quiet);
         set_safe_mode(SafeMode::Off);
         let status = sd_status();

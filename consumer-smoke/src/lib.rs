@@ -20,7 +20,8 @@ static STATE: Sink = Sink::essential("state.log");
 /// Trace anchor for Eden `trace.*`. Arguments (x0..x4):
 /// speed = `SdSpeed` discriminant (0 Unknown, 1 Identification, 2 DefaultSpeed,
 /// 3 HighSpeed, 4 Sdr12, 5 Sdr25, 6 Sdr50, 7 Sdr104, 8 Ddr50), degraded,
-/// quiet, optional sink ready, safe mode (0 auto, 1 on, 2 off).
+/// quiet, optional sink ready, safe mode (0 auto, 1 on, 2 off), raw SDK mode
+/// (x5; 0xffffffff when the query gave none).
 #[no_mangle]
 #[inline(never)]
 pub extern "C" fn smoke_report(
@@ -29,8 +30,9 @@ pub extern "C" fn smoke_report(
     quiet: u32,
     optional_ready: u32,
     mode: u32,
+    raw: u32,
 ) -> u32 {
-    std::hint::black_box(speed + degraded + quiet + optional_ready + mode)
+    std::hint::black_box(speed ^ degraded ^ quiet ^ optional_ready ^ mode ^ raw)
 }
 
 #[cfg(target_os = "switch")]
@@ -59,7 +61,9 @@ fn boot_line() {
     let status = sd_status();
     let optional_ready = EVENTS.ready();
     let line = format!(
-        "plugin=fs_guard_smoke sd_speed={} degraded={} sd_safe_mode={} quiet={} optional_sink_ready={}\n",
+        "plugin=fs_guard_smoke build={} sd_raw={} sd_speed={} degraded={} sd_safe_mode={} quiet={} optional_sink_ready={}\n",
+        env!("BUILD_COMMIT"),
+        status.raw.map_or_else(|| "none".to_string(), |raw| raw.to_string()),
         status.speed.name(),
         status.degraded,
         status.safe_mode.name(),
@@ -73,6 +77,7 @@ fn boot_line() {
         u32::from(status.quiet),
         u32::from(optional_ready),
         status.safe_mode as u32,
+        status.raw.unwrap_or(u32::MAX),
     );
 
     // The essential sink always records the decision; the optional one only when not quiet.
