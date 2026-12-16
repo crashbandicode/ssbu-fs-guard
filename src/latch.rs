@@ -56,8 +56,15 @@ impl LogGate {
         Self(AtomicBool::new(initial))
     }
 
-    pub fn enabled(&self) -> bool {
+    /// The plugin's own preference, ignoring the SD safe mode.
+    pub fn preference(&self) -> bool {
         self.0.load(Ordering::Acquire)
+    }
+
+    /// Preference on and the SD link not degraded (`sd_safe_mode`, see [`crate::sd`]).
+    /// The first call in `auto` mode asks the SDK for the SD speed once.
+    pub fn enabled(&self) -> bool {
+        self.preference() && !crate::sd::quiet()
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -76,15 +83,26 @@ impl LogGate {
 /// ```
 pub struct Sink {
     name: &'static str,
-    gate: &'static LogGate,
+    gate: Option<&'static LogGate>,
     latch: FailureLatch,
 }
 
 impl Sink {
+    /// An optional diagnostic sink: off when its gate is off or the SD link is quiet.
     pub const fn new(name: &'static str, gate: &'static LogGate) -> Self {
         Self {
             name,
-            gate,
+            gate: Some(gate),
+            latch: FailureLatch::new(),
+        }
+    }
+
+    /// An essential sink (settings and config saves): ignores the gate and
+    /// the SD safe mode, but is still guarded and still latches after a failure.
+    pub const fn essential(name: &'static str) -> Self {
+        Self {
+            name,
+            gate: None,
             latch: FailureLatch::new(),
         }
     }
@@ -93,9 +111,13 @@ impl Sink {
         self.name
     }
 
-    /// True when the gate is on and this sink has not failed.
+    fn enabled(&self) -> bool {
+        self.gate.is_none_or(LogGate::enabled)
+    }
+
+    /// True when the sink is allowed to write and has not failed.
     pub fn ready(&self) -> bool {
-        self.gate.enabled() && !self.latch.failed()
+        self.enabled() && !self.latch.failed()
     }
 
     pub fn failed(&self) -> bool {
@@ -111,7 +133,7 @@ impl Sink {
     ) -> Option<io::Result<T>> {
         let name = self.name;
         self.latch.attempt(
-            self.gate.enabled(),
+            self.enabled(),
             || crate::guard::with(operation),
             |error| report(name, error),
         )
@@ -149,6 +171,9 @@ mod tests {
 
     #[test]
     fn sink_honours_gate_and_latch() {
+        let _lock = crate::sd::TEST_LOCK.lock().unwrap();
+        crate::sd::set_speed_for_test(None);
+        crate::sd::set_safe_mode(crate::sd::SafeMode::Auto);
         static GATE: LogGate = LogGate::new(false);
         static SINK: Sink = Sink::new("t.log", &GATE);
         let reports = Cell::new(0);
@@ -175,5 +200,26 @@ mod tests {
         assert!(SINK.failed() && !SINK.ready());
         assert!(SINK.run(|| Ok(2), |_, _| reports.set(99)).is_none());
         assert_eq!(reports.get(), 1);
+    }
+
+    #[test]
+    fn degraded_sd_silences_optional_sinks_but_not_essential() {
+        use crate::sd::{set_safe_mode, set_speed_for_test, SafeMode, SdSpeed};
+        let _lock = crate::sd::TEST_LOCK.lock().unwrap();
+        static GATE: LogGate = LogGate::new(true);
+        static OPTIONAL: Sink = Sink::new("o.log", &GATE);
+        static ESSENTIAL: Sink = Sink::essential("settings.ini");
+        set_safe_mode(SafeMode::Auto);
+        set_speed_for_test(Some(SdSpeed::HighSpeed));
+        assert!(GATE.preference() && !GATE.enabled());
+        assert!(OPTIONAL.run(|| Ok(1), |_, _| {}).is_none());
+        assert!(matches!(ESSENTIAL.run(|| Ok(2), |_, _| {}), Some(Ok(2))));
+        set_speed_for_test(Some(SdSpeed::Sdr104));
+        assert!(matches!(OPTIONAL.run(|| Ok(3), |_, _| {}), Some(Ok(3))));
+        set_safe_mode(SafeMode::On);
+        assert!(OPTIONAL.run(|| Ok(4), |_, _| {}).is_none());
+        assert!(ESSENTIAL.ready());
+        set_safe_mode(SafeMode::Auto);
+        set_speed_for_test(None);
     }
 }
