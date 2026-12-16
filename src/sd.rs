@@ -7,7 +7,8 @@
 //! `Unknown`, which changes nothing.
 //!
 //! Policy (`sd_safe_mode=auto|on|off`, default `auto`):
-//! * `auto`: quiet when the mode is known and below SDR104.
+//! * `auto`: quiet for Identification, DefaultSpeed, HighSpeed, Sdr12 and Sdr25
+//!   (a failing or 1-bit link's fallback modes). Sdr50, Sdr104 and Ddr50 are healthy.
 //! * `on`: always quiet. `off`: never quiet.
 //!
 //! Quiet turns every [`crate::latch::LogGate`] off. Essential sinks
@@ -63,9 +64,18 @@ impl SdSpeed {
         }
     }
 
-    /// Known and below SDR104.
+    /// The modes a failing or 1-bit link falls back to. Sdr50, Sdr104 and Ddr50
+    /// are healthy (a slower 4-bit card can negotiate Sdr50 or Ddr50);
+    /// Unknown changes nothing.
     pub fn is_degraded(self) -> bool {
-        !matches!(self, Self::Unknown | Self::Sdr104)
+        matches!(
+            self,
+            Self::Identification
+                | Self::DefaultSpeed
+                | Self::HighSpeed
+                | Self::Sdr12
+                | Self::Sdr25
+        )
     }
 
     fn code(self) -> u32 {
@@ -268,14 +278,12 @@ mod tests {
                 assert_eq!(decide(mode, speed), want, "{mode:?} {speed:?}");
             }
         }
-        for speed in [
-            SdSpeed::Identification,
-            SdSpeed::Sdr12,
-            SdSpeed::Sdr25,
-            SdSpeed::Sdr50,
-            SdSpeed::Ddr50,
-        ] {
-            assert!(decide(SafeMode::Auto, speed), "{speed:?} is below SDR104");
+        for speed in [SdSpeed::Identification, SdSpeed::Sdr12, SdSpeed::Sdr25] {
+            assert!(decide(SafeMode::Auto, speed), "{speed:?} is a fallback mode");
+        }
+        for speed in [SdSpeed::Sdr50, SdSpeed::Ddr50] {
+            assert!(!decide(SafeMode::Auto, speed), "{speed:?} is healthy");
+            assert!(decide(SafeMode::On, speed) && !decide(SafeMode::Off, speed));
         }
     }
 
