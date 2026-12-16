@@ -110,8 +110,25 @@ pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     with(|| fs::read_to_string(path))
 }
 
-pub fn read_dir(path: impl AsRef<Path>) -> io::Result<fs::ReadDir> {
-    with(|| fs::read_dir(path))
+/// Directory iterator whose `next()` and drop (the handle close) run inside the guard.
+pub struct ReadDir(Option<fs::ReadDir>);
+
+impl Iterator for ReadDir {
+    type Item = io::Result<fs::DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        with(|| self.0.as_mut().and_then(Iterator::next))
+    }
+}
+
+impl Drop for ReadDir {
+    fn drop(&mut self) {
+        with(|| drop(self.0.take()));
+    }
+}
+
+pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
+    with(|| fs::read_dir(path)).map(|dir| ReadDir(Some(dir)))
 }
 
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
@@ -160,6 +177,12 @@ mod tests {
         assert!(!exists(&p) && exists(&q));
         assert_eq!(read(&q).unwrap().len(), 8);
         assert_eq!(read_dir(&d).unwrap().count(), 1);
+        let names: Vec<_> = read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("b.log")]);
+        assert!(read_dir(d.join("missing")).is_err());
         remove_file(&q).unwrap();
         fs::remove_dir_all(&d).unwrap();
     }
